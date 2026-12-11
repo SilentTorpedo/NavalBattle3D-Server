@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.17.0"},"description":"Server stanze per Naval Battle 3D: abbina due giocatori e smista i messaggi","main":"server.js","name":"naval-battle-3d-server","scripts":{"start":"node server.js"},"version":"1.0.0"}
