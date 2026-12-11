@@ -14,6 +14,7 @@ const { WebSocketServer } = require("ws");
 const PORTA = process.env.PORT || 8765;
 const server = new WebSocketServer({ port: PORTA });
 const stanze = new Map(); // codice -> [giocatore1, giocatore2]
+const codaCasuale = []; // giocatori in attesa di un avversario casuale
 
 function nuovoCodice() {
   const lettere = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -68,6 +69,28 @@ server.on("connection", (socket) => {
       // Avvisa entrambi: si puo iniziare.
       invia(stanza[0], { tipo: "avversario_entrato", codice });
       invia(socket, { tipo: "avversario_entrato", codice });
+    } else if (messaggio.tipo === "cerca_partita") {
+      // Avversario casuale: se c'e gia qualcuno in coda, abbina
+      // i due in una stanza; altrimenti metti in attesa.
+      const altro = codaCasuale.find((s2) => s2 !== socket && s2.readyState === s2.OPEN);
+      if (altro) {
+        codaCasuale.splice(codaCasuale.indexOf(altro), 1);
+        const codice = nuovoCodice();
+        stanze.set(codice, [altro, socket]);
+        altro.codiceStanza = codice;
+        socket.codiceStanza = codice;
+        console.log("Partita casuale abbinata, stanza:", codice);
+        invia(altro, { tipo: "avversario_entrato", codice });
+        invia(socket, { tipo: "avversario_entrato", codice });
+      } else {
+        if (!codaCasuale.includes(socket)) codaCasuale.push(socket);
+        invia(socket, { tipo: "in_coda" });
+        console.log("Giocatore in coda per partita casuale. In attesa:", codaCasuale.length);
+      }
+    } else if (messaggio.tipo === "annulla_ricerca") {
+      const indice = codaCasuale.indexOf(socket);
+      if (indice !== -1) codaCasuale.splice(indice, 1);
+      console.log("Ricerca casuale annullata. In attesa:", codaCasuale.length);
     } else if (messaggio.tipo === "messaggio") {
       // Passa l'evento di gioco all'altro giocatore della stanza.
       const stanza = stanze.get(socket.codiceStanza);
@@ -81,6 +104,8 @@ server.on("connection", (socket) => {
   });
 
   socket.on("close", () => {
+    const indiceCoda = codaCasuale.indexOf(socket);
+    if (indiceCoda !== -1) codaCasuale.splice(indiceCoda, 1);
     const stanza = stanze.get(socket.codiceStanza);
     if (stanza) {
       for (const altro of stanza) {
