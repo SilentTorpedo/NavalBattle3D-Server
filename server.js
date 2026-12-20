@@ -1,20 +1,19 @@
-// Server di Naval Battle 3D — smista i messaggi tra due giocatori.
-// Non conosce le regole del gioco: crea stanze con un codice,
-// abbina i due giocatori e passa i messaggi dall'uno all'altro.
+// Server condiviso dei giochi di Erjon (Naval Battle 3D, Puntini e
+// Quadretti, ...). Non conosce le regole: crea stanze con un codice,
+// abbina due giocatori DELLO STESSO GIOCO e passa i messaggi.
 //
-// AVVIO IN LOCALE (per provare sul tuo computer):
-//   1. Installa Node.js da https://nodejs.org
-//   2. In questa cartella:  npm install
-//   3. Poi:                 node server.js
-// Il server ascolta sulla porta 8765 (o quella di process.env.PORT,
-// quando lo metteremo su un hosting vero per giocare da internet).
+// Ogni richiesta porta "gioco" (es. "naval", "puntini"): le code
+// casuali sono separate per gioco e in una stanza si entra solo se
+// il gioco coincide. I vecchi client senza "gioco" valgono "naval".
+//
+// AVVIO IN LOCALE: npm install, poi node server.js (porta 8765).
 
 const { WebSocketServer } = require("ws");
 
 const PORTA = process.env.PORT || 8765;
 const server = new WebSocketServer({ port: PORTA });
-const stanze = new Map(); // codice -> [giocatore1, giocatore2]
-const codaCasuale = []; // giocatori in attesa di un avversario casuale
+const stanze = new Map(); // codice -> { gioco, giocatori: [s1, s2] }
+const codeCasuali = new Map(); // gioco -> [socket in attesa]
 
 function nuovoCodice() {
   const lettere = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -34,8 +33,13 @@ function invia(socket, oggetto) {
   }
 }
 
+function giocoDi(messaggio) {
+  return String(messaggio.gioco || "naval").toLowerCase();
+}
+
 server.on("connection", (socket) => {
   socket.codiceStanza = null;
+  socket.gioco = null;
   console.log("Giocatore connesso.");
 
   socket.on("message", (datiGrezzi) => {
@@ -48,10 +52,11 @@ server.on("connection", (socket) => {
 
     if (messaggio.tipo === "crea_stanza") {
       const codice = nuovoCodice();
-      stanze.set(codice, [socket]);
+      socket.gioco = giocoDi(messaggio);
+      stanze.set(codice, { gioco: socket.gioco, giocatori: [socket] });
       socket.codiceStanza = codice;
       invia(socket, { tipo: "stanza_creata", codice });
-      console.log("Stanza creata:", codice);
+      console.log("Stanza creata:", codice, "gioco:", socket.gioco);
     } else if (messaggio.tipo === "entra_stanza") {
       const codice = String(messaggio.codice || "").toUpperCase().trim();
       const stanza = stanze.get(codice);
@@ -59,43 +64,49 @@ server.on("connection", (socket) => {
         invia(socket, { tipo: "errore", testo: "Codice stanza non trovato." });
         return;
       }
-      if (stanza.length >= 2) {
+      if (stanza.gioco !== giocoDi(messaggio)) {
+        invia(socket, { tipo: "errore", testo: "Questa stanza e di un altro gioco." });
+        return;
+      }
+      if (stanza.giocatori.length >= 2) {
         invia(socket, { tipo: "errore", testo: "Stanza gia piena." });
         return;
       }
-      stanza.push(socket);
+      socket.gioco = stanza.gioco;
+      stanza.giocatori.push(socket);
       socket.codiceStanza = codice;
       console.log("Giocatore entrato nella stanza:", codice);
-      // Avvisa entrambi: si puo iniziare.
-      invia(stanza[0], { tipo: "avversario_entrato", codice });
+      invia(stanza.giocatori[0], { tipo: "avversario_entrato", codice });
       invia(socket, { tipo: "avversario_entrato", codice });
     } else if (messaggio.tipo === "cerca_partita") {
-      // Avversario casuale: se c'e gia qualcuno in coda, abbina
-      // i due in una stanza; altrimenti metti in attesa.
-      const altro = codaCasuale.find((s2) => s2 !== socket && s2.readyState === s2.OPEN);
+      socket.gioco = giocoDi(messaggio);
+      const coda = codeCasuali.get(socket.gioco) || [];
+      const altro = coda.find((s2) => s2 !== socket && s2.readyState === s2.OPEN);
       if (altro) {
-        codaCasuale.splice(codaCasuale.indexOf(altro), 1);
+        coda.splice(coda.indexOf(altro), 1);
+        codeCasuali.set(socket.gioco, coda);
         const codice = nuovoCodice();
-        stanze.set(codice, [altro, socket]);
+        stanze.set(codice, { gioco: socket.gioco, giocatori: [altro, socket] });
         altro.codiceStanza = codice;
         socket.codiceStanza = codice;
-        console.log("Partita casuale abbinata, stanza:", codice);
+        console.log("Partita casuale abbinata, stanza:", codice, "gioco:", socket.gioco);
         invia(altro, { tipo: "avversario_entrato", codice });
         invia(socket, { tipo: "avversario_entrato", codice });
       } else {
-        if (!codaCasuale.includes(socket)) codaCasuale.push(socket);
+        if (!coda.includes(socket)) coda.push(socket);
+        codeCasuali.set(socket.gioco, coda);
         invia(socket, { tipo: "in_coda" });
-        console.log("Giocatore in coda per partita casuale. In attesa:", codaCasuale.length);
+        console.log("In coda per", socket.gioco + ". In attesa:", coda.length);
       }
     } else if (messaggio.tipo === "annulla_ricerca") {
-      const indice = codaCasuale.indexOf(socket);
-      if (indice !== -1) codaCasuale.splice(indice, 1);
-      console.log("Ricerca casuale annullata. In attesa:", codaCasuale.length);
+      for (const coda of codeCasuali.values()) {
+        const indice = coda.indexOf(socket);
+        if (indice !== -1) coda.splice(indice, 1);
+      }
     } else if (messaggio.tipo === "messaggio") {
-      // Passa l'evento di gioco all'altro giocatore della stanza.
       const stanza = stanze.get(socket.codiceStanza);
       if (!stanza) return;
-      for (const altro of stanza) {
+      for (const altro of stanza.giocatori) {
         if (altro !== socket) {
           invia(altro, { tipo: "messaggio", dati: messaggio.dati });
         }
@@ -104,11 +115,13 @@ server.on("connection", (socket) => {
   });
 
   socket.on("close", () => {
-    const indiceCoda = codaCasuale.indexOf(socket);
-    if (indiceCoda !== -1) codaCasuale.splice(indiceCoda, 1);
+    for (const coda of codeCasuali.values()) {
+      const indice = coda.indexOf(socket);
+      if (indice !== -1) coda.splice(indice, 1);
+    }
     const stanza = stanze.get(socket.codiceStanza);
     if (stanza) {
-      for (const altro of stanza) {
+      for (const altro of stanza.giocatori) {
         if (altro !== socket) {
           invia(altro, { tipo: "avversario_uscito" });
         }
@@ -120,4 +133,4 @@ server.on("connection", (socket) => {
   });
 });
 
-console.log("Server Naval Battle 3D in ascolto sulla porta", PORTA);
+console.log("Server condiviso in ascolto sulla porta", PORTA);
