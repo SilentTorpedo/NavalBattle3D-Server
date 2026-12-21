@@ -121,6 +121,7 @@ function mandaAggiornamento(codice, stanza) {
       giocatori: collegati(stanza).length,
       max: stanza.max,
       conferme: stanza.pronti.size,
+      scelta_ia: Boolean(stanza.sceltaIa),
       tuo_indice: indice,
       io_confermato: stanza.pronti.has(posto.socket),
     });
@@ -156,18 +157,26 @@ function chiudiStanza(codice, stanza) {
   stanze.delete(codice);
 }
 
-function faiPartire(codice, stanza) {
+function faiPartire(codice, stanza, aggiungiIa = false) {
   if (stanza.iniziata) return;
   stanza.iniziata = true;
+  stanza.sceltaIa = false;
+  if (stanza.timerVotoIa) clearTimeout(stanza.timerVotoIa);
+  stanza.timerVotoIa = null;
   const seme = Math.floor(Math.random() * 2000000000);
-  const n = collegati(stanza).length;
+  const umani = collegati(stanza).length;
+  // Posti IA aggiunti dall'host: la partita diventa da 4, ma i
+  // posti veri (socket/token) restano solo quelli umani.
+  const n = aggiungiIa ? stanza.max : umani;
   stanza.nGiocatori = n;
+  stanza.umani = umani;
   stanza.posti.forEach((posto, indice) => {
     if (!posto.socket) return;
     const oggetto = {
       tipo: "partita_iniziata",
       codice,
       giocatori: n,
+      umani,
       tuo_indice: indice,
       seme,
     };
@@ -182,7 +191,7 @@ function faiPartire(codice, stanza) {
   });
   if (stanza.gioco === "carte") programmaPulizia(codice, stanza, PULIZIA_PARTITA_MS);
   console.log("Partita iniziata, stanza:", codice, "gioco:", stanza.gioco,
-    "giocatori:", n);
+    "giocatori:", n, "umani:", umani);
 }
 
 function controllaPartenza(codice, stanza) {
@@ -190,7 +199,27 @@ function controllaPartenza(codice, stanza) {
   if (n >= stanza.max) {
     faiPartire(codice, stanza); // piena: si parte da soli
   } else if (stanza.max > 2 && n >= 2 && stanza.pronti.size >= n) {
-    faiPartire(codice, stanza); // tutti hanno confermato AVVIA IL GIOCO
+    // Tutti hanno confermato in 2 o 3 (Il Pozzo): prima di partire
+    // l'host sceglie se riempire i posti vuoti con l'IA fino a 4.
+    if (stanza.gioco === "carte" && !stanza.sceltaIa) {
+      // Votazione posti IA: tutti votano, basta il 50%
+      // (in 2 basta 1 voto, in 3 ne servono 2). Chi non vota
+      // entro 20 secondi conta come PARTI COSI'.
+      stanza.sceltaIa = true;
+      stanza.votiIa = new Map();
+      stanza.scadenzaVotoIa = Date.now() + 20000;
+      mandaATutti(stanza, { tipo: "scelta_ia", codice, umani: n,
+        voti_ia: 0, secondi: 20 });
+      stanza.timerVotoIa = setTimeout(() => {
+        if (stanze.get(codice) === stanza && stanza.sceltaIa
+            && !stanza.iniziata) {
+          faiPartire(codice, stanza, false);
+        }
+      }, 20000);
+      if (stanza.timerVotoIa.unref) stanza.timerVotoIa.unref();
+    } else if (stanza.gioco !== "carte") {
+      faiPartire(codice, stanza);
+    }
   }
 }
 
@@ -199,6 +228,9 @@ function entraInStanza(socket, codice, stanza) {
   stanza.posti.push(nuovoPosto(socket));
   socket.codiceStanza = codice;
   stanza.pronti.clear(); // chi c'era deve riconfermare
+  stanza.sceltaIa = false; // entrato qualcuno: votazione annullata
+  stanza.votiIa.clear();
+  if (stanza.timerVotoIa) clearTimeout(stanza.timerVotoIa);
   if (stanza.max <= 2) {
     if (stanza.posti.length >= 2) {
       stanza.iniziata = true;
@@ -221,6 +253,10 @@ function nuovaStanza(gioco, max, casuale) {
     nGiocatori: 0,
     posti: [],
     pronti: new Set(),
+    sceltaIa: false,
+    votiIa: new Map(),
+    timerVotoIa: null,
+    umani: 0,
     pausa: null,
     snapshot: null,
     timerPulizia: null,
@@ -351,9 +387,35 @@ server.on("connection", (socket) => {
       const stanza = stanze.get(socket.codiceStanza);
       if (!stanza || stanza.iniziata || stanza.max <= 2) return;
       if (messaggio.pronto) stanza.pronti.add(socket);
-      else stanza.pronti.delete(socket);
+      else {
+        stanza.pronti.delete(socket);
+        stanza.sceltaIa = false; // conferma ritirata: votazione annullata
+        stanza.votiIa.clear();
+        if (stanza.timerVotoIa) clearTimeout(stanza.timerVotoIa);
+      }
       mandaAggiornamento(socket.codiceStanza, stanza);
       controllaPartenza(socket.codiceStanza, stanza);
+    } else if (messaggio.tipo === "voto_ia") {
+      const stanza = stanze.get(socket.codiceStanza);
+      if (!stanza || stanza.iniziata || !stanza.sceltaIa) return;
+      if (indiceDiSocket(stanza, socket) === -1) return;
+      if (stanza.votiIa.has(socket)) return; // un voto a testa
+      stanza.votiIa.set(socket, Boolean(messaggio.aggiungi));
+      const n = collegati(stanza).length;
+      const votiIa = [...stanza.votiIa.values()]
+        .filter(Boolean).length;
+      const soglia = Math.ceil(n / 2); // 50% basta: 2->1, 3->2
+      if (votiIa >= soglia) {
+        faiPartire(socket.codiceStanza, stanza, true);
+      } else if (stanza.votiIa.size >= n) {
+        faiPartire(socket.codiceStanza, stanza, false);
+      } else {
+        mandaATutti(stanza, { tipo: "scelta_ia",
+          codice: socket.codiceStanza, umani: n,
+          voti_ia: votiIa,
+          secondi: Math.max(0, Math.round(
+            (stanza.scadenzaVotoIa - Date.now()) / 1000)) });
+      }
     } else if (messaggio.tipo === "annulla_ricerca") {
       for (const coda of codeCasuali.values()) {
         const indice = coda.indexOf(socket);
@@ -536,6 +598,9 @@ server.on("connection", (socket) => {
         // altri ricevono la stanza aggiornata coi nuovi indici.
         if (indice !== -1) stanza.posti.splice(indice, 1);
         stanza.pronti.clear();
+        stanza.sceltaIa = false; // uscito qualcuno: votazione annullata
+        stanza.votiIa.clear();
+        if (stanza.timerVotoIa) clearTimeout(stanza.timerVotoIa);
         if (stanza.posti.length === 0) {
           chiudiStanza(codice, stanza);
           console.log("Stanza vuota chiusa:", codice);
