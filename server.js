@@ -1,8 +1,10 @@
 // Server condiviso dei giochi di Erjon (Naval Battle 3D, Puntini e
-// Quadretti, Il Pozzo, ...). Non conosce le regole: crea stanze con
+// Quadretti, Il Pozzo, Il Bugiardo). Non conosce le regole: crea
+// stanze con
 // un codice, abbina giocatori DELLO STESSO GIOCO e passa i messaggi.
 //
-// Ogni richiesta porta "gioco" (es. "naval", "puntini", "carte"): le
+// Ogni richiesta porta "gioco" (es. "naval", "puntini", "carte",
+// "bugiardo"): le
 // code casuali sono separate per gioco e in una stanza si entra solo
 // se il gioco coincide. I vecchi client senza "gioco" valgono "naval".
 //
@@ -10,18 +12,21 @@
 // secondo entra arriva "avversario_entrato" a tutti e due; se uno
 // esce, l'altro riceve "avversario_uscito" e la stanza si chiude.
 //
-// Stanze con "maxGiocatori" > 2 (Il Pozzo: 4): la stanza aspetta di
+// Stanze con "maxGiocatori" > 2 (Il Pozzo e Il Bugiardo: 4): la
+// stanza aspetta di
 // riempirsi (prioritario da 4), ma se tutti i presenti (almeno 2)
 // confermano con {tipo:"conferma_avvio", pronto:true} la partita
 // parte subito anche in 2 o 3. Al raggiungimento del massimo parte
 // da sola. La partenza e' {tipo:"partita_iniziata", codice,
 // giocatori, tuo_indice, seme, token_rientro}: stesso seme per tutti,
-// token di rientro DIVERSO e segreto per ogni posto (solo Il Pozzo).
+// token di rientro DIVERSO e segreto per ogni posto (giochi
+// completi: Il Pozzo e Il Bugiardo).
 // Prima della partenza ogni cambiamento manda "stanza_aggiornata"
 // {codice, giocatori, max, conferme, tuo_indice, io_confermato}.
 // Se uno entra o esce dalla lobby, le conferme si azzerano.
 //
-// IL POZZO, partita iniziata:
+// GIOCHI COMPLETI (Il Pozzo "carte", Il Bugiardo "bugiardo"),
+// partita iniziata:
 // - PAUSA ONLINE: {tipo:"pausa_online"} mette in pausa tutta la
 //   partita per 90 secondi (scadenza decisa dal server). Tutti
 //   ricevono {tipo:"pausa_online", indice, secondi:90}. Chi ha
@@ -34,7 +39,7 @@
 //   {tipo:"giocatore_disconnesso", indice} (il client fa giocare
 //   l'IA media su quel posto). La stanza NON si chiude, nemmeno
 //   in 2 giocatori.
-// - RIENTRO: {tipo:"rientra_partita", gioco:"carte", codice,
+// - RIENTRO: {tipo:"rientra_partita", gioco, codice,
 //   indice, token} rimette il giocatore al suo posto se il token
 //   e' quello del posto e non ha abbandonato. Riceve
 //   {tipo:"rientro_accettato", codice, giocatori, tuo_indice,
@@ -44,7 +49,12 @@
 //   aggiornato. Se nessuno e' collegato, il server manda l'ultimo
 //   snapshot salvato dal client ospite ({tipo:"salva_snapshot"}).
 //   Nello snapshot le mani coperte altrui sono ridotte a conteggio:
-//   ognuno riceve esatta solo la propria mano.
+//   ognuno riceve esatta la propria mano e quelle dei posti
+//   computer (IA aggiunta, abbandonati, disconnessi, sostituiti),
+//   cosi' chi rientra puo' eseguire le mosse IA. Il Bugiardo:
+//   anche pila centrale, carte tolte e carte dichiarate coperte
+//   sono ridotte a conteggio (le carte aperte in una sfida le
+//   manda il client nell'evento, le vedono tutti).
 // - ABBANDONO: {tipo:"abbandona_partita"} e' definitivo: token
 //   annullato, niente rientro, gli altri ricevono
 //   {tipo:"giocatore_abbandonato", indice} e il client fa giocare
@@ -63,6 +73,12 @@ const TEMPO_PAUSA_ONLINE_MS = parseInt(process.env.POZZO_PAUSA_MS, 10)
 const PULIZIA_PARTITA_MS = 2 * 60 * 60 * 1000; // stanza ferma da 2 ore
 const PULIZIA_FINITA_MS = 10 * 60 * 1000; // partita finita: 10 minuti
 const server = new WebSocketServer({ port: PORTA });
+// Giochi con stanza fino a 4, votazione IA, pausa online,
+// rientro col token e snapshot: Il Pozzo e Il Bugiardo.
+const GIOCHI_COMPLETI = new Set(["carte", "bugiardo"]);
+function giocoCompleto(gioco) {
+  return GIOCHI_COMPLETI.has(gioco);
+}
 // codice -> { gioco, max, casuale, iniziata, finita, nGiocatori,
 //   posti: [{socket, tokenHash, abbandonato, nome}],
 //   pronti: Set<socket>, pausa: {indice, scadenza, timer}|null,
@@ -180,7 +196,7 @@ function faiPartire(codice, stanza, aggiungiIa = false) {
       tuo_indice: indice,
       seme,
     };
-    if (stanza.gioco === "carte") {
+    if (giocoCompleto(stanza.gioco)) {
       // Token segreto del posto: serve per rientrare se la
       // connessione cade. Il server ne tiene solo l'impronta.
       const token = crypto.randomBytes(24).toString("hex");
@@ -189,7 +205,7 @@ function faiPartire(codice, stanza, aggiungiIa = false) {
     }
     invia(posto.socket, oggetto);
   });
-  if (stanza.gioco === "carte") programmaPulizia(codice, stanza, PULIZIA_PARTITA_MS);
+  if (giocoCompleto(stanza.gioco)) programmaPulizia(codice, stanza, PULIZIA_PARTITA_MS);
   console.log("Partita iniziata, stanza:", codice, "gioco:", stanza.gioco,
     "giocatori:", n, "umani:", umani);
 }
@@ -199,9 +215,10 @@ function controllaPartenza(codice, stanza) {
   if (n >= stanza.max) {
     faiPartire(codice, stanza); // piena: si parte da soli
   } else if (stanza.max > 2 && n >= 2 && stanza.pronti.size >= n) {
-    // Tutti hanno confermato in 2 o 3 (Il Pozzo): prima di partire
+    // Tutti hanno confermato in 2 o 3 (giochi completi): prima di
+    // partire
     // l'host sceglie se riempire i posti vuoti con l'IA fino a 4.
-    if (stanza.gioco === "carte" && !stanza.sceltaIa) {
+    if (giocoCompleto(stanza.gioco) && !stanza.sceltaIa) {
       // Votazione posti IA: tutti votano, basta il 50%
       // (in 2 basta 1 voto, in 3 ne servono 2). Chi non vota
       // entro 20 secondi conta come PARTI COSI'.
@@ -217,7 +234,7 @@ function controllaPartenza(codice, stanza) {
         }
       }, 20000);
       if (stanza.timerVotoIa.unref) stanza.timerVotoIa.unref();
-    } else if (stanza.gioco !== "carte") {
+    } else if (!giocoCompleto(stanza.gioco)) {
       faiPartire(codice, stanza);
     }
   }
@@ -263,15 +280,38 @@ function nuovaStanza(gioco, max, casuale) {
   };
 }
 
-// Snapshot per un destinatario: mani coperte altrui solo conteggio,
-// la propria mano esatta. Il resto dello stato e' pubblico.
+// Snapshot per un destinatario: mani coperte altrui solo conteggio;
+// esatte la propria mano e quelle dei posti computer (IA aggiunta,
+// abbandonati, disconnessi, sostituiti: le gioca un client, e chi
+// rientra deve poterle eseguire). Il resto dello stato e' pubblico,
+// tranne le parti coperte de Il Bugiardo (pila centrale, carte
+// tolte, carte dichiarate non ancora aperte): solo conteggio.
 function snapshotPer(stato, indice) {
   if (!stato || typeof stato !== "object") return null;
   const copia = Object.assign({}, stato);
   const mani = Array.isArray(stato.mani) ? stato.mani : [];
   copia.mani_conteggi = mani.map((m) => (Array.isArray(m) ? m.length : 0));
   copia.mano_propria = Array.isArray(mani[indice]) ? mani[indice] : [];
+  const abbandonati = Array.isArray(stato.abbandonati)
+    ? stato.abbandonati : [];
+  copia.mani_esatte = {};
+  mani.forEach((mano, i) => {
+    const postoComputer = (Array.isArray(stato.posti_ia)
+        && stato.posti_ia[i])
+      || abbandonati.includes(i)
+      || (Array.isArray(stato.disconnessi) && stato.disconnessi[i])
+      || (Array.isArray(stato.sostituiti) && stato.sostituiti[i]);
+    if (i !== indice && postoComputer && Array.isArray(mano)) {
+      copia.mani_esatte[String(i)] = mano;
+    }
+  });
   delete copia.mani;
+  for (const chiave of ["pila", "tolte", "carte_dichiarate"]) {
+    if (Array.isArray(stato[chiave])) {
+      copia[chiave + "_conteggio"] = stato[chiave].length;
+      delete copia[chiave];
+    }
+  }
   return copia;
 }
 
@@ -311,7 +351,8 @@ server.on("connection", (socket) => {
     }
     const stanzaCorrente = stanze.get(socket.codiceStanza);
     if (stanzaCorrente && stanzaCorrente.iniziata
-        && stanzaCorrente.gioco === "carte" && !stanzaCorrente.finita) {
+        && giocoCompleto(stanzaCorrente.gioco)
+        && !stanzaCorrente.finita) {
       programmaPulizia(socket.codiceStanza, stanzaCorrente, PULIZIA_PARTITA_MS);
     }
 
@@ -422,11 +463,12 @@ server.on("connection", (socket) => {
         if (indice !== -1) coda.splice(indice, 1);
       }
     } else if (messaggio.tipo === "rientra_partita") {
-      // Rientro Il Pozzo: posto riservato + token segreto.
+      // Rientro giochi completi: posto riservato + token segreto.
       const codice = String(messaggio.codice || "").toUpperCase().trim();
       const stanza = stanze.get(codice);
       const indice = parseInt(messaggio.indice, 10);
-      if (!stanza || stanza.gioco !== "carte" || giocoDi(messaggio) !== "carte"
+      if (!stanza || !giocoCompleto(stanza.gioco)
+          || giocoDi(messaggio) !== stanza.gioco
           || !stanza.iniziata || stanza.finita
           || !Number.isFinite(indice) || indice < 0
           || indice >= stanza.posti.length
@@ -441,7 +483,7 @@ server.on("connection", (socket) => {
       }
       posto.socket = socket;
       socket.codiceStanza = codice;
-      socket.gioco = "carte";
+      socket.gioco = stanza.gioco;
       programmaPulizia(codice, stanza, PULIZIA_PARTITA_MS);
       invia(socket, {
         tipo: "rientro_accettato",
@@ -469,7 +511,7 @@ server.on("connection", (socket) => {
       console.log("Giocatore", indice, "rientrato nella stanza:", codice);
     } else if (messaggio.tipo === "pausa_online") {
       const stanza = stanze.get(socket.codiceStanza);
-      if (!stanza || stanza.gioco !== "carte" || !stanza.iniziata
+      if (!stanza || !giocoCompleto(stanza.gioco) || !stanza.iniziata
           || stanza.finita) return;
       const indice = indiceDiSocket(stanza, socket);
       if (indice === -1 || stanza.posti[indice].abbandonato) return;
@@ -502,7 +544,7 @@ server.on("connection", (socket) => {
       terminaPausa(socket.codiceStanza, stanza, false);
     } else if (messaggio.tipo === "abbandona_partita") {
       const stanza = stanze.get(socket.codiceStanza);
-      if (!stanza || stanza.gioco !== "carte" || !stanza.iniziata) return;
+      if (!stanza || !giocoCompleto(stanza.gioco) || !stanza.iniziata) return;
       const indice = indiceDiSocket(stanza, socket);
       if (indice === -1) return;
       const posto = stanza.posti[indice];
@@ -519,7 +561,7 @@ server.on("connection", (socket) => {
       }
     } else if (messaggio.tipo === "partita_finita") {
       const stanza = stanze.get(socket.codiceStanza);
-      if (!stanza || stanza.gioco !== "carte" || !stanza.iniziata) return;
+      if (!stanza || !giocoCompleto(stanza.gioco) || !stanza.iniziata) return;
       stanza.finita = true;
       if (stanza.pausa && stanza.pausa.timer) clearTimeout(stanza.pausa.timer);
       stanza.pausa = null;
@@ -527,7 +569,7 @@ server.on("connection", (socket) => {
       console.log("Partita finita, stanza:", socket.codiceStanza);
     } else if (messaggio.tipo === "salva_snapshot") {
       const stanza = stanze.get(socket.codiceStanza);
-      if (!stanza || stanza.gioco !== "carte" || !stanza.iniziata
+      if (!stanza || !giocoCompleto(stanza.gioco) || !stanza.iniziata
           || stanza.finita) return;
       const indice = indiceDiSocket(stanza, socket);
       if (indice === -1 || stanza.posti[indice].abbandonato) return;
@@ -537,7 +579,7 @@ server.on("connection", (socket) => {
       }
     } else if (messaggio.tipo === "invia_snapshot") {
       const stanza = stanze.get(socket.codiceStanza);
-      if (!stanza || stanza.gioco !== "carte" || !stanza.iniziata) return;
+      if (!stanza || !giocoCompleto(stanza.gioco) || !stanza.iniziata) return;
       const destinatario = parseInt(messaggio.destinatario, 10);
       if (!Number.isFinite(destinatario) || destinatario < 0
           || destinatario >= stanza.posti.length) return;
@@ -552,7 +594,7 @@ server.on("connection", (socket) => {
       });
     } else if (messaggio.tipo === "richiedi_snapshot_salvato") {
       const stanza = stanze.get(socket.codiceStanza);
-      if (!stanza || stanza.gioco !== "carte" || !stanza.iniziata
+      if (!stanza || !giocoCompleto(stanza.gioco) || !stanza.iniziata
           || stanza.finita) {
         invia(socket, { tipo: "partita_non_disponibile" });
         return;
@@ -613,7 +655,8 @@ server.on("connection", (socket) => {
         chiudiStanza(codice, stanza);
         console.log("Stanza chiusa:", codice);
       } else if (indice !== -1) {
-        // Il Pozzo: posto riservato. Se ha abbandonato lo sanno
+        // Giochi completi: posto riservato. Se ha abbandonato lo
+        // sanno
         // gia' tutti; altrimenti e' una disconnessione e puo'
         // rientrare col suo token. La stanza resta anche in 2.
         const posto = stanza.posti[indice];
