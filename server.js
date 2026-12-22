@@ -74,8 +74,8 @@ const PULIZIA_PARTITA_MS = 2 * 60 * 60 * 1000; // stanza ferma da 2 ore
 const PULIZIA_FINITA_MS = 10 * 60 * 1000; // partita finita: 10 minuti
 const server = new WebSocketServer({ port: PORTA });
 // Giochi con stanza fino a 4, votazione IA, pausa online,
-// rientro col token e snapshot: Il Pozzo e Il Bugiardo.
-const GIOCHI_COMPLETI = new Set(["carte", "bugiardo"]);
+// rientro col token e snapshot: Il Pozzo, Il Bugiardo e Murlan.
+const GIOCHI_COMPLETI = new Set(["carte", "bugiardo", "murlan"]);
 function giocoCompleto(gioco) {
   return GIOCHI_COMPLETI.has(gioco);
 }
@@ -562,6 +562,8 @@ server.on("connection", (socket) => {
     } else if (messaggio.tipo === "partita_finita") {
       const stanza = stanze.get(socket.codiceStanza);
       if (!stanza || !giocoCompleto(stanza.gioco) || !stanza.iniziata) return;
+      const indiceFinita = indiceDiSocket(stanza, socket);
+      if (indiceFinita === -1 || stanza.posti[indiceFinita].abbandonato) return;
       stanza.finita = true;
       if (stanza.pausa && stanza.pausa.timer) clearTimeout(stanza.pausa.timer);
       stanza.pausa = null;
@@ -574,16 +576,21 @@ server.on("connection", (socket) => {
       const indice = indiceDiSocket(stanza, socket);
       if (indice === -1 || stanza.posti[indice].abbandonato) return;
       const contatore = parseInt(messaggio.contatore, 10) || 0;
+      if (contatore < 0 || contatore > 100000) return;
       if (!stanza.snapshot || contatore >= stanza.snapshot.contatore) {
         stanza.snapshot = { stato: messaggio.stato, contatore };
       }
     } else if (messaggio.tipo === "invia_snapshot") {
       const stanza = stanze.get(socket.codiceStanza);
-      if (!stanza || !giocoCompleto(stanza.gioco) || !stanza.iniziata) return;
+      if (!stanza || !giocoCompleto(stanza.gioco) || !stanza.iniziata
+          || stanza.finita) return;
+      const mittenteSnap = indiceDiSocket(stanza, socket);
+      if (mittenteSnap === -1 || stanza.posti[mittenteSnap].abbandonato) return;
       const destinatario = parseInt(messaggio.destinatario, 10);
       if (!Number.isFinite(destinatario) || destinatario < 0
           || destinatario >= stanza.posti.length) return;
       const contatore = parseInt(messaggio.contatore, 10) || 0;
+      if (contatore < 0 || contatore > 100000) return;
       if (!stanza.snapshot || contatore >= stanza.snapshot.contatore) {
         stanza.snapshot = { stato: messaggio.stato, contatore };
       }
@@ -600,7 +607,8 @@ server.on("connection", (socket) => {
         return;
       }
       const indice = indiceDiSocket(stanza, socket);
-      if (indice === -1 || !stanza.snapshot) {
+      if (indice === -1 || stanza.posti[indice].abbandonato
+          || !stanza.snapshot) {
         invia(socket, { tipo: "partita_non_disponibile" });
         return;
       }
@@ -613,6 +621,8 @@ server.on("connection", (socket) => {
       const stanza = stanze.get(socket.codiceStanza);
       if (!stanza) return;
       const mittente = indiceDiSocket(stanza, socket);
+      if (stanza.iniziata && mittente !== -1
+          && stanza.posti[mittente].abbandonato) return;
       const dati = messaggio.dati || {};
       if (dati.tipo === "nome" && mittente !== -1) {
         stanza.posti[mittente].nome = String(dati.nome || "").slice(0, 14);
