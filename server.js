@@ -77,13 +77,141 @@
 
 const { WebSocketServer } = require("ws");
 const crypto = require("crypto");
+const http = require("http");
+const https = require("https");
 
 const PORTA = process.env.PORT || 8765;
 const TEMPO_PAUSA_ONLINE_MS = parseInt(process.env.POZZO_PAUSA_MS, 10)
   || 90 * 1000; // 1 minuto e 30 secondi (variabile solo per i test)
 const PULIZIA_PARTITA_MS = 2 * 60 * 60 * 1000; // stanza ferma da 2 ore
 const PULIZIA_FINITA_MS = 10 * 60 * 1000; // partita finita: 10 minuti
-const server = new WebSocketServer({ port: PORTA });
+// SEGNALA UN PROBLEMA: i giochi mandano qui la segnalazione e il
+// server la inoltra a FormSubmit con Referer/Origin veri. Da app
+// nativa Godot quelle intestazioni mancano e FormSubmit rifiuta
+// in silenzio (HTTP 200 con success:"false"): era il motivo per
+// cui le segnalazioni non arrivavano. L'indirizzo di destinazione
+// resta solo sul server, mai mostrato ai giocatori.
+// ATTENZIONE: la prima volta FormSubmit manda a quell'indirizzo
+// una email "Activate Form": finche' non viene cliccata, risponde
+// success:"false" e qui restituiamo 503 con activation:true.
+const EMAIL_SEGNALAZIONI = process.env.EMAIL_SEGNALAZIONI
+  || "silentorpedo94@gmail.com";
+const URL_PUBBLICO = process.env.URL_PUBBLICO
+  || "https://navalbattle3d-server.onrender.com";
+const inviiSegnala = new Map(); // ip -> [tempi] anti-spam
+
+function rispondiJson(res, codice, oggetto) {
+  const corpo = JSON.stringify(oggetto);
+  res.writeHead(codice, { "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(corpo) });
+  res.end(corpo);
+}
+
+function inoltraSegnalazione(dati, res) {
+  const payload = JSON.stringify({
+    email: dati.email,
+    message: dati.message,
+    gioco: dati.gioco,
+    lingua: dati.lingua || dati.lingua_gioco || "",
+    _subject: dati._subject || (dati.gioco + " - Segnalazione problema"),
+    _template: "table",
+    _captcha: "false",
+    _url: URL_PUBBLICO + "/",
+  });
+  const destinazione = process.env.FORMSUBMIT_URL
+    || ("https://formsubmit.co/ajax/" + EMAIL_SEGNALAZIONI);
+  const url = new URL(destinazione);
+  const richiesta = (url.protocol === "http:" ? http : https).request({
+    hostname: url.hostname,
+    port: url.port || (url.protocol === "http:" ? 80 : 443),
+    path: url.pathname + url.search,
+    method: "POST",
+    timeout: 15000,
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "Content-Length": Buffer.byteLength(payload),
+      Referer: URL_PUBBLICO + "/",
+      Origin: URL_PUBBLICO,
+      "User-Agent": "SilentTorpedo-Games/1.0",
+    },
+  }, (risposta) => {
+    let corpo = "";
+    risposta.on("data", (pezzo) => { corpo += pezzo; });
+    risposta.on("end", () => {
+      let esito = null;
+      try { esito = JSON.parse(corpo); } catch (e) { /* non JSON */ }
+      const ok = esito && (esito.success === true
+        || String(esito.success) === "true");
+      if (ok) {
+        rispondiJson(res, 200, { success: true });
+      } else {
+        const messaggio = esito && esito.message
+          ? String(esito.message) : "Invio non riuscito";
+        console.log("Segnalazione rifiutata da FormSubmit:",
+          messaggio.slice(0, 160));
+        rispondiJson(res, 503, { success: false,
+          activation: /activ/i.test(messaggio), message: messaggio });
+      }
+    });
+  });
+  richiesta.on("timeout", () => richiesta.destroy(new Error("timeout")));
+  richiesta.on("error", (errore) => {
+    console.log("Segnalazione: errore inoltro:", errore.message);
+    rispondiJson(res, 502, { success: false,
+      message: "Server email non raggiungibile" });
+  });
+  richiesta.end(payload);
+}
+
+const serverHttp = http.createServer((req, res) => {
+  if (req.method === "GET" && (req.url === "/" || req.url === "/salute")) {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("OK");
+    return;
+  }
+  if (req.method !== "POST" || req.url !== "/segnala-problema") {
+    rispondiJson(res, 404, { success: false, message: "Non trovato" });
+    return;
+  }
+  const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "")
+    .split(",")[0].trim();
+  const ora = Date.now();
+  const recenti = (inviiSegnala.get(ip) || [])
+    .filter((t) => ora - t < 10 * 60 * 1000);
+  if (recenti.length >= 5) {
+    rispondiJson(res, 429, { success: false,
+      message: "Troppe segnalazioni, riprova tra poco" });
+    return;
+  }
+  let corpo = "";
+  req.on("data", (pezzo) => {
+    corpo += pezzo;
+    if (corpo.length > 16384) req.destroy();
+  });
+  req.on("end", () => {
+    let dati;
+    try { dati = JSON.parse(corpo); } catch (e) {
+      rispondiJson(res, 400, { success: false, message: "Dati non validi" });
+      return;
+    }
+    const email = String(dati.email || "").trim().slice(0, 120);
+    const messaggio = String(dati.message || "").trim().slice(0, 4000);
+    const gioco = String(dati.gioco || "Gioco").trim().slice(0, 60);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !messaggio) {
+      rispondiJson(res, 400, { success: false,
+        message: "Email o messaggio non validi" });
+      return;
+    }
+    recenti.push(ora);
+    inviiSegnala.set(ip, recenti);
+    inoltraSegnalazione({ email, message: messaggio, gioco,
+      lingua: String(dati.lingua || dati.lingua_gioco || "").slice(0, 20),
+      _subject: String(dati._subject || "").slice(0, 120) }, res);
+  });
+});
+const server = new WebSocketServer({ server: serverHttp });
+serverHttp.listen(PORTA);
 // Giochi con stanza fino a 4, votazione IA, pausa online,
 // rientro col token e snapshot: Il Pozzo, Il Bugiardo e Murlan.
 const GIOCHI_COMPLETI = new Set(["carte", "bugiardo", "murlan"]);
@@ -915,4 +1043,4 @@ server.on("connection", (socket) => {
   });
 });
 
-console.log("Server condiviso in ascolto sulla porta", PORTA);
+console.log("Server condiviso (WebSocket + /segnala-problema) in ascolto sulla porta", PORTA);
