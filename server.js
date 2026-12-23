@@ -1,5 +1,5 @@
 // Server condiviso dei giochi di Erjon (Naval Battle 3D, Puntini e
-// Quadretti, Il Pozzo, Il Bugiardo). Non conosce le regole: crea
+// Quadretti, Il Pozzo, Il Bugiardo, Murlan). Non conosce le regole: crea
 // stanze con
 // un codice, abbina giocatori DELLO STESSO GIOCO e passa i messaggi.
 //
@@ -62,6 +62,17 @@
 // - FINE: {tipo:"partita_finita"} chiude la partita: un rientro
 //   dopo riceve {tipo:"partita_non_disponibile"}.
 //
+// AMICI (Murlan "murlan", Il Pozzo "carte", Il Bugiardo
+// "bugiardo"): ID giocatore persistente sul telefono
+// (MRL-/POZ-/BUG-XXXX-XXXX, uno per gioco) + segreto locale. Il server tiene in
+// memoria presenza, richieste e inviti: registra_giocatore,
+// aggiorna_amici, richiesta_amico, risposta_amico, rimuovi_amico,
+// invito_partita. Le liste amici restano salvate sul telefono e
+// vengono ridichiarate a ogni registrazione, quindi un riavvio del
+// server non le cancella; richieste non ancora consegnate si
+// perdono col riavvio. L'invito esterno (WhatsApp/copia) lo fa il
+// client con codice stanza + ID, senza passare dal server.
+//
 // AVVIO IN LOCALE: npm install, poi node server.js (porta 8765).
 
 const { WebSocketServer } = require("ws");
@@ -85,6 +96,13 @@ function giocoCompleto(gioco) {
 //   snapshot: {stato, contatore}|null, timerPulizia }
 const stanze = new Map();
 const codeCasuali = new Map(); // gioco -> [socket in attesa] (stanze da 2)
+// Amici: "gioco:id" -> {segretoHash, nome, avatar, socket,
+// amici:Set<id dichiarati>, richieste:Set<id in attesa>}.
+// Registri separati per gioco: un ID Pozzo non invita in Murlan.
+const giocatoriAmici = new Map();
+const ID_AMICI_RE = /^(MRL|POZ|BUG)-[A-Z2-9]{4}-[A-Z2-9]{4}$/;
+const PREFISSO_ID = { murlan: "MRL", carte: "POZ", bugiardo: "BUG" };
+function chiaveGiocatore(gioco, id) { return gioco + ":" + id; }
 
 function nuovoCodice() {
   const lettere = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -114,8 +132,45 @@ function maxDi(messaggio) {
   return Math.min(4, Math.max(2, max));
 }
 
-function nuovoPosto(socket) {
-  return { socket, tokenHash: null, abbandonato: false, nome: "" };
+function nuovoPosto(socket, giocatoreId = "") {
+  return { socket, tokenHash: null, abbandonato: false, nome: "",
+    giocatoreId: idAmicoValido(giocatoreId) ? giocatoreId : "" };
+}
+
+function idAmicoValido(id, gioco) {
+  if (typeof id !== "string" || !ID_AMICI_RE.test(id)) return false;
+  return !gioco || id.startsWith(PREFISSO_ID[gioco] + "-");
+}
+
+function profiloPubblico(gioco, id) {
+  const g = giocatoriAmici.get(chiaveGiocatore(gioco, id));
+  return { id, nome: g ? g.nome : "", avatar: g ? g.avatar : -1,
+    online: Boolean(g && g.socket && g.socket.readyState === g.socket.OPEN) };
+}
+
+function statoAmiciDi(gioco, g) {
+  return [...g.amici].map((id) => profiloPubblico(gioco, id));
+}
+
+function avvisaPresenza(gioco, id) {
+  const profilo = profiloPubblico(gioco, id);
+  for (const [chiave, altro] of giocatoriAmici) {
+    if (chiave !== chiaveGiocatore(gioco, id)
+        && chiave.startsWith(gioco + ":")
+        && altro.amici.has(id) && altro.socket) {
+      invia(altro.socket, { tipo: "amico_stato", amico: profilo });
+    }
+  }
+}
+
+function idsAmiciValidi(valore, proprioId, gioco) {
+  const ids = [];
+  if (!Array.isArray(valore)) return ids;
+  for (const id of valore) {
+    if (idAmicoValido(id, gioco) && id !== proprioId
+        && !ids.includes(id) && ids.length < 50) ids.push(id);
+  }
+  return ids;
 }
 
 function collegati(stanza) {
@@ -138,6 +193,7 @@ function mandaAggiornamento(codice, stanza) {
       max: stanza.max,
       conferme: stanza.pronti.size,
       scelta_ia: Boolean(stanza.sceltaIa),
+      casuale: Boolean(stanza.casuale),
       tuo_indice: indice,
       io_confermato: stanza.pronti.has(posto.socket),
     });
@@ -195,6 +251,7 @@ function faiPartire(codice, stanza, aggiungiIa = false) {
       umani,
       tuo_indice: indice,
       seme,
+      casuale: Boolean(stanza.casuale),
     };
     if (giocoCompleto(stanza.gioco)) {
       // Token segreto del posto: serve per rientrare se la
@@ -240,9 +297,9 @@ function controllaPartenza(codice, stanza) {
   }
 }
 
-function entraInStanza(socket, codice, stanza) {
+function entraInStanza(socket, codice, stanza, giocatoreId = "") {
   socket.gioco = stanza.gioco;
-  stanza.posti.push(nuovoPosto(socket));
+  stanza.posti.push(nuovoPosto(socket, giocatoreId));
   socket.codiceStanza = codice;
   stanza.pronti.clear(); // chi c'era deve riconfermare
   stanza.sceltaIa = false; // entrato qualcuno: votazione annullata
@@ -340,6 +397,8 @@ function indiceDiSocket(stanza, socket) {
 server.on("connection", (socket) => {
   socket.codiceStanza = null;
   socket.gioco = null;
+  socket.giocatoreId = null; // socket presenza amici
+  socket.giocoAmici = null;
   console.log("Giocatore connesso.");
 
   socket.on("message", (datiGrezzi) => {
@@ -356,13 +415,164 @@ server.on("connection", (socket) => {
       programmaPulizia(socket.codiceStanza, stanzaCorrente, PULIZIA_PARTITA_MS);
     }
 
+
+    if (messaggio.tipo === "registra_giocatore"
+        || messaggio.tipo === "aggiorna_amici"
+        || messaggio.tipo === "richiesta_amico"
+        || messaggio.tipo === "risposta_amico"
+        || messaggio.tipo === "rimuovi_amico"
+        || messaggio.tipo === "invito_partita") {
+      const giocoAmici = giocoDi(messaggio);
+      if (!PREFISSO_ID[giocoAmici]) return;
+      if (messaggio.tipo === "registra_giocatore") {
+        const id = String(messaggio.id || "").toUpperCase().trim();
+        const segreto = String(messaggio.segreto || "");
+        if (!idAmicoValido(id, giocoAmici) || segreto.length < 16
+            || segreto.length > 128) {
+          invia(socket, { tipo: "errore_id" });
+          return;
+        }
+        let g = giocatoriAmici.get(chiaveGiocatore(giocoAmici, id));
+        if (g && g.segretoHash
+            && hashToken(segreto) !== g.segretoHash) {
+          invia(socket, { tipo: "errore_id" }); // ID di un altro
+          return;
+        }
+        if (!g) {
+          g = { segretoHash: null, nome: "", avatar: -1, socket: null,
+            amici: new Set(), richieste: new Set() };
+          giocatoriAmici.set(chiaveGiocatore(giocoAmici, id), g);
+        }
+        if (g.socket && g.socket !== socket) {
+          g.socket.giocatoreId = null;
+          try { g.socket.close(); } catch (e) { /* gia' chiusa */ }
+        }
+        g.segretoHash = hashToken(segreto);
+        g.nome = String(messaggio.nome || "").slice(0, 14);
+        g.avatar = Math.min(49, Math.max(-1,
+          parseInt(messaggio.avatar, 10) || 0));
+        g.amici = new Set(idsAmiciValidi(messaggio.amici, id,
+          giocoAmici));
+        g.socket = socket;
+        socket.giocatoreId = id;
+        socket.giocoAmici = giocoAmici;
+        invia(socket, {
+          tipo: "registrato",
+          id,
+          richieste: [...g.richieste].map(
+            (da) => profiloPubblico(giocoAmici, da)),
+          amici: statoAmiciDi(giocoAmici, g),
+        });
+        avvisaPresenza(giocoAmici, id);
+        return;
+      }
+      const mioId = socket.giocatoreId;
+      const io = mioId ? giocatoriAmici.get(
+        chiaveGiocatore(giocoAmici, mioId)) : null;
+      if (!io || io.socket !== socket
+          || socket.giocoAmici !== giocoAmici) {
+        invia(socket, { tipo: "errore_id" });
+        return;
+      }
+      if (messaggio.tipo === "aggiorna_amici") {
+        io.amici = new Set(idsAmiciValidi(messaggio.amici, mioId,
+          giocoAmici));
+        invia(socket, { tipo: "amici_stato",
+          amici: statoAmiciDi(giocoAmici, io) });
+        return;
+      }
+      const altroId = String(messaggio.a || "").toUpperCase().trim();
+      if (!idAmicoValido(altroId, giocoAmici) || altroId === mioId) {
+        invia(socket, { tipo: "errore_amico" });
+        return;
+      }
+      if (messaggio.tipo === "richiesta_amico") {
+        let altro = giocatoriAmici.get(chiaveGiocatore(giocoAmici, altroId));
+        if (!altro) {
+          // ID non ancora visto: la richiesta aspetta in memoria
+          // finche' quel telefono si registra (o il server riavvia).
+          altro = { segretoHash: null, nome: "", avatar: -1,
+            socket: null, amici: new Set(), richieste: new Set() };
+          giocatoriAmici.set(chiaveGiocatore(giocoAmici, altroId),
+            altro);
+        }
+        if (io.amici.has(altroId) && altro.amici.has(mioId)) {
+          invia(socket, { tipo: "amicizia_accettata",
+            amico: profiloPubblico(giocoAmici, altroId) });
+          return;
+        }
+        altro.richieste.add(mioId);
+        if (altro.socket) {
+          invia(altro.socket, { tipo: "richiesta_amico",
+            da: profiloPubblico(giocoAmici, mioId) });
+        }
+        invia(socket, { tipo: "richiesta_inviata", a: altroId,
+          online: Boolean(altro.socket) });
+        return;
+      }
+      if (messaggio.tipo === "risposta_amico") {
+        io.richieste.delete(altroId);
+        const altro = giocatoriAmici.get(chiaveGiocatore(giocoAmici, altroId));
+        if (messaggio.accetta) {
+          io.amici.add(altroId);
+          if (altro) {
+            altro.amici.add(mioId);
+            altro.richieste.delete(mioId);
+            if (altro.socket) {
+              invia(altro.socket, { tipo: "amicizia_accettata",
+                amico: profiloPubblico(giocoAmici, mioId) });
+            }
+          }
+          invia(socket, { tipo: "amicizia_accettata",
+            amico: profiloPubblico(giocoAmici, altroId) });
+        } else if (altro && altro.socket) {
+          invia(altro.socket, { tipo: "richiesta_rifiutata", da: mioId });
+        }
+        return;
+      }
+      if (messaggio.tipo === "rimuovi_amico") {
+        io.amici.delete(altroId);
+        const altro = giocatoriAmici.get(chiaveGiocatore(giocoAmici, altroId));
+        if (altro) {
+          altro.amici.delete(mioId);
+          altro.richieste.delete(mioId);
+          if (altro.socket) {
+            invia(altro.socket, { tipo: "amico_rimosso", id: mioId });
+          }
+        }
+        invia(socket, { tipo: "amici_stato",
+          amici: statoAmiciDi(giocoAmici, io) });
+        return;
+      }
+      if (messaggio.tipo === "invito_partita") {
+        const codice = String(messaggio.codice || "")
+          .toUpperCase().trim();
+        const stanza = stanze.get(codice);
+        const altro = giocatoriAmici.get(chiaveGiocatore(giocoAmici, altroId));
+        // Invita solo chi e' davvero in quella stanza aperta.
+        const sonoInStanza = stanza && stanza.gioco === giocoAmici
+          && !stanza.iniziata
+          && stanza.posti.some((p) => p.giocatoreId === mioId && p.socket);
+        if (!sonoInStanza || !altro || !altro.socket) {
+          invia(socket, { tipo: "invito_non_consegnato", a: altroId });
+          return;
+        }
+        invia(altro.socket, { tipo: "invito_partita", codice,
+          da: profiloPubblico(giocoAmici, mioId) });
+        invia(socket, { tipo: "invito_inviato", a: altroId });
+        return;
+      }
+      return;
+    }
+
     if (messaggio.tipo === "crea_stanza") {
       const codice = nuovoCodice();
       socket.gioco = giocoDi(messaggio);
       const stanza = nuovaStanza(socket.gioco, maxDi(messaggio), false);
       stanze.set(codice, stanza);
-      invia(socket, { tipo: "stanza_creata", codice });
-      entraInStanza(socket, codice, stanza);
+      invia(socket, { tipo: "stanza_creata", codice,
+        casuale: false });
+      entraInStanza(socket, codice, stanza, messaggio.giocatore_id);
       console.log("Stanza creata:", codice, "gioco:", socket.gioco,
         "max:", stanza.max);
     } else if (messaggio.tipo === "entra_stanza") {
@@ -380,8 +590,14 @@ server.on("connection", (socket) => {
         invia(socket, { tipo: "errore", testo: "Stanza gia piena." });
         return;
       }
+      if (idAmicoValido(messaggio.giocatore_id, stanza.gioco)
+          && stanza.posti.some((p) =>
+            p.giocatoreId === messaggio.giocatore_id && p.socket)) {
+        invia(socket, { tipo: "errore", testo: "Gia in stanza." });
+        return;
+      }
       console.log("Giocatore entrato nella stanza:", codice);
-      entraInStanza(socket, codice, stanza);
+      entraInStanza(socket, codice, stanza, messaggio.giocatore_id);
     } else if (messaggio.tipo === "cerca_partita") {
       socket.gioco = giocoDi(messaggio);
       const max = maxDi(messaggio);
@@ -404,7 +620,8 @@ server.on("connection", (socket) => {
           console.log("Stanza casuale creata:", codiceTrovato,
             "gioco:", socket.gioco, "max:", max);
         }
-        entraInStanza(socket, codiceTrovato, stanzaTrovata);
+        entraInStanza(socket, codiceTrovato, stanzaTrovata,
+          messaggio.giocatore_id);
         return;
       }
       const coda = codeCasuali.get(socket.gioco) || [];
@@ -490,6 +707,7 @@ server.on("connection", (socket) => {
         codice,
         giocatori: stanza.nGiocatori,
         tuo_indice: indice,
+        casuale: Boolean(stanza.casuale),
         pausa: pausaPubblica(stanza),
       });
       mandaATutti(stanza, { tipo: "giocatore_rientrato", indice }, indice);
@@ -637,6 +855,16 @@ server.on("connection", (socket) => {
   });
 
   socket.on("close", () => {
+    if (socket.giocatoreId && socket.giocoAmici) {
+      const g = giocatoriAmici.get(
+        chiaveGiocatore(socket.giocoAmici, socket.giocatoreId));
+      if (g && g.socket === socket) {
+        g.socket = null;
+        avvisaPresenza(socket.giocoAmici, socket.giocatoreId);
+      }
+      socket.giocatoreId = null;
+      socket.giocoAmici = null;
+    }
     for (const coda of codeCasuali.values()) {
       const indice = coda.indexOf(socket);
       if (indice !== -1) coda.splice(indice, 1);
